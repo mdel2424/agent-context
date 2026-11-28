@@ -19,9 +19,11 @@ One-page guide for working across **Ubuntu desktop**, **laptop**, and **Android*
 Run these from **any** project folder:
 
 ```bash
-csync resume          # Pull sessions → pick thread via cresume → auto-push on exit
-csync codex           # Pull sessions → start fresh Codex → auto-push on exit
+csync resume          # Pick a thread via cresume and push on exit
+csync codex           # Start fresh Codex and push on exit
 ```
+
+You can run `csync resume` in a second terminal while another task is running. Both launch commands try to pull first and open with local sessions when a pull is unavailable. To bring a running session's latest checkpoint to your other machine, run `csync push` on the source machine. If the remote has advanced and a rebase is needed, `csync` saves the checkpoint locally and retries on exit.
 
 Manual commands if you need them:
 ```bash

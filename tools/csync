@@ -14,16 +14,33 @@ machine_name() {
   fi
 }
 
-ensure_repo() {
+ensure_repo_directory() {
   if [[ ! -d "$SESSIONS_DIR/.git" ]]; then
     echo "csync: $SESSIONS_DIR is not a git repo yet." >&2
-    exit 1
-  fi
-  if [[ -d "$SESSIONS_DIR/.git/rebase-merge" || -d "$SESSIONS_DIR/.git/rebase-apply" ]]; then
-    echo "csync: git rebase is in progress in $SESSIONS_DIR. Resolve or abort it first." >&2
-    exit 1
+    return 1
   fi
 }
+
+ensure_repo() {
+  if [[ -d "$SESSIONS_DIR/.git/rebase-merge" || -d "$SESSIONS_DIR/.git/rebase-apply" ]]; then
+    echo "csync: git rebase is in progress in $SESSIONS_DIR. Resolve or abort it first." >&2
+    return 1
+  fi
+}
+
+# Keep Git operations serialized, with a separate shared lock for running sessions.
+with_sync_lock() (
+  ensure_repo_directory || return
+  exec 9>>"$SESSIONS_DIR/.git/csync-sync.lock" || return
+  flock -x 9 || return
+  "$@"
+)
+
+with_session_lock() (
+  ensure_repo_directory || return
+  exec 8>>"$SESSIONS_DIR/.git/csync-session.lock" || return
+  "$@"
+)
 
 check_large_files() {
   local oversized
@@ -34,53 +51,66 @@ check_large_files() {
         if (( size > MAX_FILE_BYTES )); then
           printf "%s (%d MB)\n" "$f" $(( size / 1048576 ))
         fi
-      done)
+      done) || return
   if [[ -n "$oversized" ]]; then
     echo "csync: refusing to commit file(s) > 95 MiB (GitHub rejects > 100 MB):" >&2
     echo "$oversized" >&2
     echo "Compress or archive those rollouts before pushing." >&2
-    exit 1
+    return 1
   fi
 }
 
 cmd_status() {
-  ensure_repo
+  ensure_repo || return
   git -C "$SESSIONS_DIR" fetch --quiet origin 2>/dev/null || echo "csync: (offline or fetch failed; showing local state)" >&2
   git -C "$SESSIONS_DIR" status -sb
 }
 
-cmd_pull() {
-  ensure_repo
-  if [[ -n "$(git -C "$SESSIONS_DIR" status --porcelain)" ]]; then
-    echo "csync: local uncommitted session changes exist; run 'csync push' first." >&2
-    git -C "$SESSIONS_DIR" status -sb >&2
-    exit 1
+pull_sessions() {
+  ensure_repo || return
+  local status
+  status=$(git -C "$SESSIONS_DIR" status --porcelain) || return
+  if [[ -n "$status" ]]; then
+    echo "csync: local session changes are pending." >&2
+    return 1
   fi
-  git -C "$SESSIONS_DIR" fetch origin main
-  if ! git -C "$SESSIONS_DIR" pull --ff-only origin main; then
-    echo "csync: local and remote commits diverged. Run 'csync push' to rebase non-conflicting sessions or inspect manually." >&2
-    exit 1
+  git -C "$SESSIONS_DIR" pull --ff-only origin main
+}
+
+cmd_pull() {
+  if ! flock -nx 8; then
+    echo "csync: a session is running. Wait for it to exit before pulling." >&2
+    return 1
+  fi
+  if ! pull_sessions; then
+    echo "csync: pull failed. Run 'csync push' to sync pending changes or check the output above." >&2
+    return 1
   fi
 }
 
 cmd_push() {
-  ensure_repo
-  check_large_files
+  ensure_repo || return
+  check_large_files || return
   local msg="${*:-sync $(machine_name) $(date -Iseconds)}"
 
-  git -C "$SESSIONS_DIR" add -A
+  git -C "$SESSIONS_DIR" add -A || return
   if ! git -C "$SESSIONS_DIR" diff --cached --quiet; then
-    git -C "$SESSIONS_DIR" commit -m "$msg"
+    git -C "$SESSIONS_DIR" commit -m "$msg" || return
   fi
 
-  git -C "$SESSIONS_DIR" fetch origin main 2>/dev/null || true
-  if git -C "$SESSIONS_DIR" show-ref --verify --quiet refs/remotes/origin/main; then
+  if git -C "$SESSIONS_DIR" fetch origin main 2>/dev/null &&
+     git -C "$SESSIONS_DIR" show-ref --verify --quiet refs/remotes/origin/main; then
     if ! git -C "$SESSIONS_DIR" merge-base --is-ancestor origin/main HEAD; then
+      if ! flock -nx 8; then
+        echo "csync: changes are saved locally. Finish the running sessions before syncing remote changes." >&2
+        return 1
+      fi
       if ! git -C "$SESSIONS_DIR" rebase origin/main; then
-        git -C "$SESSIONS_DIR" rebase --abort
-        echo "csync: CONFLICT — the same rollout file was modified on both machines!" >&2
-        echo "Rebase aborted safely. Inspect $SESSIONS_DIR with 'git status' / 'git log --all --oneline -n 10'." >&2
-        exit 1
+        if [[ -d "$SESSIONS_DIR/.git/rebase-merge" || -d "$SESSIONS_DIR/.git/rebase-apply" ]]; then
+          git -C "$SESSIONS_DIR" rebase --abort || return
+        fi
+        echo "csync: rebase failed. Inspect $SESSIONS_DIR with 'git status' or 'git log --all --oneline -n 10'." >&2
+        return 1
       fi
     fi
   fi
@@ -88,21 +118,25 @@ cmd_push() {
   git -C "$SESSIONS_DIR" push -u origin main
 }
 
-cmd_resume() {
-  cmd_pull
-  local rc=0
-  cresume "$@" || rc=$?
-  echo "csync: pushing updated Codex sessions..."
-  cmd_push "resume $(machine_name) $(date -Iseconds)"
-  return "$rc"
+prepare_launch() {
+  if flock -nx 8; then
+    if ! pull_sessions; then
+      echo "csync: opening with local sessions." >&2
+    fi
+  else
+    echo "csync: opening with local sessions while another csync session is running." >&2
+  fi
+  flock -s 8
 }
 
-cmd_codex() {
-  cmd_pull
-  local rc=0
-  codex "$@" || rc=$?
+cmd_launch() {
+  local mode=$1 rc=0
+  shift
+  with_sync_lock prepare_launch || return
+  "$@" 8>&- || rc=$?
+  flock -u 8 || return
   echo "csync: pushing updated Codex sessions..."
-  cmd_push "codex $(machine_name) $(date -Iseconds)"
+  with_sync_lock cmd_push "$mode $(machine_name) $(date -Iseconds)" || return
   return "$rc"
 }
 
@@ -114,17 +148,17 @@ Commands:
   pull                 Fetch and fast-forward ~/.codex/sessions from origin/main
   push [message]       Commit new/updated rollouts, safely rebase if needed, and push
   status               Show local and remote sync status
-  resume [args...]     Pull sessions, run cresume, then push on exit
-  codex [args...]      Pull sessions, run codex, then push on exit
+  resume [args...]     Sync when possible, run cresume, then push on exit
+  codex [args...]      Sync when possible, run codex, then push on exit
 EOF
 }
 
 case "${1:-}" in
-  pull)   shift; cmd_pull "$@" ;;
-  push)   shift; cmd_push "$@" ;;
-  status) shift; cmd_status "$@" ;;
-  resume) shift; cmd_resume "$@" ;;
-  codex)  shift; cmd_codex "$@" ;;
+  pull)   shift; with_session_lock with_sync_lock cmd_pull "$@" ;;
+  push)   shift; with_session_lock with_sync_lock cmd_push "$@" ;;
+  status) shift; with_sync_lock cmd_status "$@" ;;
+  resume) shift; with_session_lock cmd_launch resume cresume "$@" ;;
+  codex)  shift; with_session_lock cmd_launch codex codex "$@" ;;
   -h|--help|"") usage ;;
   *) echo "csync: unknown command '$1'" >&2; usage >&2; exit 1 ;;
 esac
