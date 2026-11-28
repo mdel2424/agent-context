@@ -5,6 +5,7 @@ CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
 SESSIONS_DIR="$CODEX_DIR/sessions"
 MACHINE_FILE="$HOME/.config/agent-sync/machine-name"
 MAX_FILE_BYTES=99614720 # 95 MiB safety margin below GitHub's 100 MB limit
+ROLLOUT_PATHS=(':(glob)**/rollout-*.jsonl' ':(glob)**/rollout-*.jsonl.zst' ':(glob,exclude)**/*.sync-conflict-*')
 
 machine_name() {
   if [[ -f "$MACHINE_FILE" ]]; then
@@ -22,8 +23,16 @@ ensure_repo_directory() {
 }
 
 ensure_repo() {
-  if [[ -d "$SESSIONS_DIR/.git/rebase-merge" || -d "$SESSIONS_DIR/.git/rebase-apply" ]]; then
-    echo "csync: git rebase is in progress in $SESSIONS_DIR. Resolve or abort it first." >&2
+  local marker branch
+  for marker in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do
+    if [[ -e "$SESSIONS_DIR/.git/$marker" ]]; then
+      echo "csync: a Git operation is in progress in $SESSIONS_DIR. Resolve or abort it first." >&2
+      return 1
+    fi
+  done
+  branch=$(git -C "$SESSIONS_DIR" symbolic-ref --quiet --short HEAD) || branch=''
+  if [[ "$branch" != main ]]; then
+    echo "csync: the sessions repository must be checked out on main." >&2
     return 1
   fi
 }
@@ -42,36 +51,67 @@ with_session_lock() (
   "$@"
 )
 
-check_large_files() {
-  local oversized
-  oversized=$(git -C "$SESSIONS_DIR" ls-files --others --modified --exclude-standard -z \
-    | while IFS= read -r -d '' f; do
-        [[ -f "$SESSIONS_DIR/$f" ]] || continue
-        size=$(stat -c%s "$SESSIONS_DIR/$f")
-        if (( size > MAX_FILE_BYTES )); then
-          printf "%s (%d MB)\n" "$f" $(( size / 1048576 ))
-        fi
-      done) || return
-  if [[ -n "$oversized" ]]; then
-    echo "csync: refusing to commit file(s) > 95 MiB (GitHub rejects > 100 MB):" >&2
-    echo "$oversized" >&2
-    echo "Compress or archive those rollouts before pushing." >&2
-    return 1
-  fi
-}
-
-cmd_status() {
-  ensure_repo || return
-  git -C "$SESSIONS_DIR" fetch --quiet origin 2>/dev/null || echo "csync: (offline or fetch failed; showing local state)" >&2
-  git -C "$SESSIONS_DIR" status -sb
-}
-
 is_rollout_path() {
   case "${1##*/}" in
     *.sync-conflict-*) return 1 ;;
     rollout-*.jsonl|rollout-*.jsonl.zst) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+check_index() {
+  local check=$1
+  local filters=()
+  if [[ "$check" == sizes ]]; then
+    filters=(--diff-filter=AMT)
+  fi
+  # Check the blobs about to be committed, including files staged by hand.
+  git -C "$SESSIONS_DIR" diff --cached --name-only --no-renames "${filters[@]}" -z |
+    while IFS= read -r -d '' path; do
+      if [[ "$check" == paths ]]; then
+        is_rollout_path "$path" && continue
+        printf 'csync: unrelated file is staged in the sessions repository: %s\n' "$path" >&2
+        return 1
+      else
+        size=$(git -C "$SESSIONS_DIR" cat-file -s ":$path") || return
+        if (( size > MAX_FILE_BYTES )); then
+          printf 'csync: refusing to commit staged file over 95 MiB: %s\n' "$path" >&2
+          return 1
+        fi
+      fi
+    done
+}
+
+changed_thread_ids() {
+  # Native rollout names put the thread UUID before an optional generation UUID.
+  local path uuid='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+  git -C "$SESSIONS_DIR" diff --name-only --no-renames -z "$1" "$2" -- "${ROLLOUT_PATHS[@]}" |
+    while IFS= read -r -d '' path; do
+      if [[ ${path##*/} =~ ^rollout-([0-9T-]{19}-)?($uuid)(_$uuid)?\.jsonl(\.zst)?$ ]]; then
+        printf '%s\n' "${BASH_REMATCH[2],,}"
+      fi
+    done
+}
+
+check_divergence() {
+  local remote=$1 base local_ids remote_ids different_ids id
+  base=$(git -C "$SESSIONS_DIR" merge-base HEAD "$remote") || return
+  local_ids=$(changed_thread_ids "$base" HEAD) || return
+  remote_ids=$(changed_thread_ids "$base" "$remote") || return
+  different_ids=$(changed_thread_ids HEAD "$remote") || return
+  while IFS= read -r id; do
+    if [[ -n "$id" && $'\n'"$local_ids"$'\n' == *$'\n'"$id"$'\n'* &&
+          $'\n'"$remote_ids"$'\n' == *$'\n'"$id"$'\n'* ]]; then
+      echo "csync: thread $id changed differently on both machines. Both versions are saved. Resolve the conflict before pushing." >&2
+      return 1
+    fi
+  done <<< "$different_ids"
+}
+
+cmd_status() {
+  ensure_repo || return
+  git -C "$SESSIONS_DIR" fetch --quiet origin 2>/dev/null || echo "csync: (offline or fetch failed; showing local state)" >&2
+  git -C "$SESSIONS_DIR" status -sb
 }
 
 stash_rollouts() (
@@ -114,7 +154,7 @@ pull_sessions() {
     return
   fi
 
-  status=$(git -C "$SESSIONS_DIR" status --porcelain --untracked-files=all) || return
+  status=$(git -C "$SESSIONS_DIR" status --porcelain --untracked-files=all -- "${ROLLOUT_PATHS[@]}") || return
   if [[ -n "$status" ]]; then
     echo "csync: local session changes are pending. Use 'csync pull --stash' to save them locally before pulling." >&2
     return 1
@@ -135,23 +175,35 @@ cmd_pull() {
 }
 
 cmd_push() {
+  local mode=$1 remote previous_remote='' attempt
+  shift
   ensure_repo || return
-  check_large_files || return
+  if ! flock -nx 8; then
+    if [[ "$mode" == auto ]]; then
+      echo "csync: another wrapped session is open. Sync will be attempted when the last session exits."
+      return 0
+    fi
+    echo "csync: close your running wrapped sessions before pushing." >&2
+    return 1
+  fi
+  check_index paths || return
+  git -C "$SESSIONS_DIR" ls-files --deduplicate --others --modified --exclude-standard -z -- "${ROLLOUT_PATHS[@]}" |
+    xargs -0 -r git -C "$SESSIONS_DIR" --literal-pathspecs add -A -- || return
+  check_index sizes || return
   local msg="${*:-sync $(machine_name) $(date -Iseconds)}"
 
-  git -C "$SESSIONS_DIR" add -A || return
   if ! git -C "$SESSIONS_DIR" diff --cached --quiet; then
     git -C "$SESSIONS_DIR" commit -m "$msg" || return
   fi
 
-  if git -C "$SESSIONS_DIR" fetch origin main 2>/dev/null &&
-     git -C "$SESSIONS_DIR" show-ref --verify --quiet refs/remotes/origin/main; then
-    if ! git -C "$SESSIONS_DIR" merge-base --is-ancestor origin/main HEAD; then
-      if ! flock -nx 8; then
-        echo "csync: changes are saved locally. Finish the running sessions before syncing remote changes." >&2
-        return 1
-      fi
-      if ! git -C "$SESSIONS_DIR" rebase origin/main; then
+  # If the other machine wins the push race, fetch and check its changes once more.
+  for attempt in 1 2; do
+    git -C "$SESSIONS_DIR" fetch origin main || break
+    remote=$(git -C "$SESSIONS_DIR" rev-parse FETCH_HEAD) || return
+    [[ "$remote" != "$previous_remote" ]] || break
+    if ! git -C "$SESSIONS_DIR" merge-base --is-ancestor "$remote" HEAD; then
+      check_divergence "$remote" || return
+      if ! git -C "$SESSIONS_DIR" rebase --no-autostash "$remote"; then
         if [[ -d "$SESSIONS_DIR/.git/rebase-merge" || -d "$SESSIONS_DIR/.git/rebase-apply" ]]; then
           git -C "$SESSIONS_DIR" rebase --abort || return
         fi
@@ -159,9 +211,14 @@ cmd_push() {
         return 1
       fi
     fi
-  fi
+    if git -C "$SESSIONS_DIR" push -u origin main; then
+      return 0
+    fi
+    previous_remote=$remote
+  done
 
-  git -C "$SESSIONS_DIR" push -u origin main
+  echo "csync: changes are saved locally. Review the error above and retry 'csync push'." >&2
+  return 1
 }
 
 prepare_launch() {
@@ -182,7 +239,7 @@ cmd_launch() {
   "$@" 8>&- || rc=$?
   flock -u 8 || return
   echo "csync: pushing updated Codex sessions..."
-  with_sync_lock cmd_push "$mode $(machine_name) $(date -Iseconds)" || return
+  with_sync_lock cmd_push auto "$mode $(machine_name) $(date -Iseconds)" || return
   return "$rc"
 }
 
@@ -201,7 +258,7 @@ EOF
 
 case "${1:-}" in
   pull)   shift; with_session_lock with_sync_lock cmd_pull "$@" ;;
-  push)   shift; with_session_lock with_sync_lock cmd_push "$@" ;;
+  push)   shift; with_session_lock with_sync_lock cmd_push manual "$@" ;;
   status) shift; with_sync_lock cmd_status "$@" ;;
   resume) shift; with_session_lock cmd_launch resume cresume "$@" ;;
   codex)  shift; with_session_lock cmd_launch codex codex "$@" ;;

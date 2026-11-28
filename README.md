@@ -23,7 +23,9 @@ csync resume          # Pick a thread via cresume and push on exit
 csync codex           # Start fresh Codex and push on exit
 ```
 
-You can run `csync resume` in a second terminal while another task is running. Both launch commands try to pull first and open with local sessions when a pull is unavailable. To bring a running session's latest checkpoint to your other machine, run `csync push` on the source machine. If the remote has advanced and a rebase is needed, `csync` saves the checkpoint locally and retries on exit.
+You can work on different threads in multiple `csync` terminals. The first launch tries to pull and falls back to local sessions if it cannot. Further launches use the local copy. Pushes run after the last wrapped session exits, so they cannot snapshot a half-written line from another wrapped session. Manual pulls and pushes require all wrapped sessions to be closed. The locks only coordinate `csync` processes on one machine. Close standalone Codex sessions that write to the same folder before syncing.
+
+Use `/exit` in Codex and wait for the push to finish before closing the terminal or opening that thread on the other machine. After closing a terminal abruptly, run `csync push` from the same machine when its wrapped sessions have exited.
 
 Manual commands if you need them:
 ```bash
@@ -68,10 +70,13 @@ Use this whenever switching between **Codex** and **Antigravity**, or handing of
 
 ## Guardrails & Troubleshooting
 
-- **Same-rollout conflict:** If you edit the *exact same* Codex thread on both machines without pushing first, `csync push` aborts the rebase cleanly and warns you instead of corrupting JSONL. (Different threads on desktop vs laptop rebase cleanly automatically.)
+- **Divergent threads:** `csync push` checks both histories for divergent changes to the same thread UUID, including different generations or compressed filenames. It stops before rebasing if it finds a conflict and leaves both histories available. Keep one active writer per thread across computers.
+- **Rollout files only:** `csync push` stages `.jsonl` and `.jsonl.zst` rollouts and skips Syncthing conflict copies. It stops if other files are already staged. Install `zstd` and update `cresume` on each machine to see compressed sessions in the picker.
 - **Large rollout (>95 MiB):** `csync push` stops before committing so GitHub's 100 MB limit doesn't poison Git history. Compress or archive that rollout first.
 - **No secrets in handoffs:** Never put `.env` values, API keys, or tokens into `~/.agent-context`.
 - **Don't sync `agy` or T3 SQLite DBs:** Local Antigravity and T3 databases stay machine-local; use `handoff` (or `agy --remote-agent` for cloud-hosted `agy` threads) instead.
+
+To run the integration tests with disposable Git repositories and fake agent commands, run `python3 -m unittest discover -s tests -v` from `~/.agent-context`. Ensure `cresume` is on `PATH` or set `CRESUME_UNDER_TEST` to the path of the picker you are testing.
 
 ---
 
