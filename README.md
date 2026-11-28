@@ -1,4 +1,97 @@
-# Private Agent Context
+# Agent Workflow Guide (`~/.agent-context`)
 
-Cross-machine and cross-agent (Codex / Antigravity) handoff snapshots live under `repos/<repo>/<branch>.md`.
-Never store secrets, tokens, or `.env` contents here.
+One-page guide for working across **Ubuntu desktop**, **laptop**, and **Android** with **Codex** (primary) and **Antigravity (`agy`)** (secondary).
+
+## The Mental Model
+
+| What | Where it lives | How it syncs |
+| :--- | :--- | :--- |
+| **Project code** | Normal Git repos (`~/dev/...`) | Normal `git pull` / `git push` |
+| **Codex threads** | `~/.codex/sessions` (`<your-user>/codex-sessions`) | `csync` (HTTPS Git, replaces Syncthing) |
+| **Private handoff notes & shared tools** | `~/.agent-context` (`mdel2424/agent-context`) | `handoff` skill (HTTPS Git, keeps public repos clean) |
+| **Android chat + approvals** | T3 Code daemon on desktop (& laptop) | T3 Connect + Android app (**Supervised** mode) |
+
+---
+
+## Everyday Workflows
+
+### 1. Codex in Terminal (Synced Desktop ↔ Laptop)
+Run these from **any** project folder:
+
+```bash
+csync resume          # Pull sessions → pick thread via cresume → auto-push on exit
+csync codex           # Pull sessions → start fresh Codex → auto-push on exit
+```
+
+Manual commands if you need them:
+```bash
+csync status          # Check ahead/behind & uncommitted rollouts
+csync pull            # Pull latest rollouts (--ff-only)
+csync push            # Commit & push rollouts (95 MiB guard + safe rebase)
+```
+
+> **Remember:** `csync` only syncs Codex transcripts—still run `git push` / `git pull` for your actual code!
+
+### 2. Private Handoffs (Codex ↔ `agy`, or Clean Checkpoints)
+Use this whenever switching between **Codex** and **Antigravity**, or handing off across machines without touching public repos:
+
+- **Before switching:** Tell Codex or `agy`: **`save handoff`**
+  - Updates `~/.agent-context/repos/<repo>/<branch>.md` (<=150 lines, zero secrets) and pushes to `mdel2424/agent-context`.
+- **On the other machine / agent:** `git pull` your code, then tell Codex or `agy`: **`resume handoff`**
+  - Pulls the handoff note and cross-checks it against actual files and `git log` on disk.
+
+### 3. Android Remote Control & Approvals (T3 Code)
+- Open the **T3 Code** Android app and pick your **desktop** environment (always on, `Linger=yes`) or **laptop** (when awake).
+- Keep permission mode on **Supervised** (T3 defaults to *Full access*) so commands/edits wait for your approval.
+- Useful host commands:
+  ```bash
+  t3 status              # Check T3 Connect & background service
+  t3 service restart     # Restart background service
+  t3 update              # Update T3 CLI + service
+  t3 service protect     # (Optional) Protect T3 server from OOM during heavy builds
+  ```
+
+### 4. Offline / Flaky / Offline Networks
+- Keep working locally on your laptop (`codex`, `cresume`, local IDE, local Git commits).
+- When back online:
+  1. `git push` your code branch
+  2. `csync push` your Codex rollouts
+  3. `git -C ~/.agent-context push` (only if you saved a handoff while offline)
+- If Cloudflare WARP hangs on restricted or flaky Wi-Fi, toggle WARP off (switch from auto-connect to manual).
+
+---
+
+## Guardrails & Troubleshooting
+
+- **Same-rollout conflict:** If you edit the *exact same* Codex thread on both machines without pushing first, `csync push` aborts the rebase cleanly and warns you instead of corrupting JSONL. (Different threads on desktop vs laptop rebase cleanly automatically.)
+- **Large rollout (>95 MiB):** `csync push` stops before committing so GitHub's 100 MB limit doesn't poison Git history. Compress or archive that rollout first.
+- **No secrets in handoffs:** Never put `.env` values, API keys, or tokens into `~/.agent-context`.
+- **Don't sync `agy` or T3 SQLite DBs:** Local Antigravity and T3 databases stay machine-local; use `handoff` (or `agy --remote-agent` for cloud-hosted `agy` threads) instead.
+
+---
+
+## New Linux Machine Setup
+
+```bash
+# 1. Authenticate GitHub CLI over HTTPS
+gh auth login
+
+# 2. Clone private context repo (includes csync + handoff skill)
+git clone https://github.com/mdel2424/agent-context.git ~/.agent-context
+
+# 3. Clone Codex sessions (back up existing folder first if present)
+[ -d ~/.codex/sessions ] && mv ~/.codex/sessions ~/.codex/sessions.bak
+git clone https://github.com/<your-user>/codex-sessions.git ~/.codex/sessions
+[ -d ~/.codex/sessions.bak ] && rsync -a --update --exclude='.stfolder' --exclude='*.sync-conflict-*' \
+  ~/.codex/sessions.bak/ ~/.codex/sessions/
+
+# 4. Label machine & link csync + shared handoff skill
+mkdir -p ~/.config/agent-sync ~/.local/bin ~/.agents/skills ~/.codex/skills
+echo "laptop" > ~/.config/agent-sync/machine-name   # or "desktop"
+ln -sfnT ~/.agent-context/tools/csync ~/.local/bin/csync
+ln -sfnT ~/.agent-context/skills/handoff ~/.agents/skills/handoff
+ln -sfnT ~/.agent-context/skills/handoff ~/.codex/skills/handoff
+
+# 5. Optional: T3 Code remote access
+t3 up --connect
+```
