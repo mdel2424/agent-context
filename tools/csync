@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
+SESSIONS_DIR="$CODEX_DIR/sessions"
+MACHINE_FILE="$HOME/.config/agent-sync/machine-name"
+MAX_FILE_BYTES=99614720 # 95 MiB safety margin below GitHub's 100 MB limit
+
+machine_name() {
+  if [[ -f "$MACHINE_FILE" ]]; then
+    tr -d '[:space:]' < "$MACHINE_FILE"
+  else
+    hostname
+  fi
+}
+
+ensure_repo() {
+  if [[ ! -d "$SESSIONS_DIR/.git" ]]; then
+    echo "csync: $SESSIONS_DIR is not a git repo yet." >&2
+    exit 1
+  fi
+  if [[ -d "$SESSIONS_DIR/.git/rebase-merge" || -d "$SESSIONS_DIR/.git/rebase-apply" ]]; then
+    echo "csync: git rebase is in progress in $SESSIONS_DIR. Resolve or abort it first." >&2
+    exit 1
+  fi
+}
+
+check_large_files() {
+  local oversized
+  oversized=$(git -C "$SESSIONS_DIR" ls-files --others --modified --exclude-standard -z \
+    | while IFS= read -r -d '' f; do
+        [[ -f "$SESSIONS_DIR/$f" ]] || continue
+        size=$(stat -c%s "$SESSIONS_DIR/$f")
+        if (( size > MAX_FILE_BYTES )); then
+          printf "%s (%d MB)\n" "$f" $(( size / 1048576 ))
+        fi
+      done)
+  if [[ -n "$oversized" ]]; then
+    echo "csync: refusing to commit file(s) > 95 MiB (GitHub rejects > 100 MB):" >&2
+    echo "$oversized" >&2
+    echo "Compress or archive those rollouts before pushing." >&2
+    exit 1
+  fi
+}
+
+cmd_status() {
+  ensure_repo
+  git -C "$SESSIONS_DIR" fetch --quiet origin 2>/dev/null || echo "csync: (offline or fetch failed; showing local state)" >&2
+  git -C "$SESSIONS_DIR" status -sb
+}
+
+cmd_pull() {
+  ensure_repo
+  if [[ -n "$(git -C "$SESSIONS_DIR" status --porcelain)" ]]; then
+    echo "csync: local uncommitted session changes exist; run 'csync push' first." >&2
+    git -C "$SESSIONS_DIR" status -sb >&2
+    exit 1
+  fi
+  git -C "$SESSIONS_DIR" fetch origin main
+  if ! git -C "$SESSIONS_DIR" pull --ff-only origin main; then
+    echo "csync: local and remote commits diverged. Run 'csync push' to rebase non-conflicting sessions or inspect manually." >&2
+    exit 1
+  fi
+}
+
+cmd_push() {
+  ensure_repo
+  check_large_files
+  local msg="${*:-sync $(machine_name) $(date -Iseconds)}"
+
+  git -C "$SESSIONS_DIR" add -A
+  if ! git -C "$SESSIONS_DIR" diff --cached --quiet; then
+    git -C "$SESSIONS_DIR" commit -m "$msg"
+  fi
+
+  git -C "$SESSIONS_DIR" fetch origin main 2>/dev/null || true
+  if git -C "$SESSIONS_DIR" show-ref --verify --quiet refs/remotes/origin/main; then
+    if ! git -C "$SESSIONS_DIR" merge-base --is-ancestor origin/main HEAD; then
+      if ! git -C "$SESSIONS_DIR" rebase origin/main; then
+        git -C "$SESSIONS_DIR" rebase --abort
+        echo "csync: CONFLICT — the same rollout file was modified on both machines!" >&2
+        echo "Rebase aborted safely. Inspect $SESSIONS_DIR with 'git status' / 'git log --all --oneline -n 10'." >&2
+        exit 1
+      fi
+    fi
+  fi
+
+  git -C "$SESSIONS_DIR" push -u origin main
+}
+
+cmd_resume() {
+  cmd_pull
+  local rc=0
+  cresume "$@" || rc=$?
+  echo "csync: pushing updated Codex sessions..."
+  cmd_push "resume $(machine_name) $(date -Iseconds)"
+  return "$rc"
+}
+
+cmd_codex() {
+  cmd_pull
+  local rc=0
+  codex "$@" || rc=$?
+  echo "csync: pushing updated Codex sessions..."
+  cmd_push "codex $(machine_name) $(date -Iseconds)"
+  return "$rc"
+}
+
+usage() {
+  cat <<'EOF'
+Usage: csync <command> [args...]
+
+Commands:
+  pull                 Fetch and fast-forward ~/.codex/sessions from origin/main
+  push [message]       Commit new/updated rollouts, safely rebase if needed, and push
+  status               Show local and remote sync status
+  resume [args...]     Pull sessions, run cresume, then push on exit
+  codex [args...]      Pull sessions, run codex, then push on exit
+EOF
+}
+
+case "${1:-}" in
+  pull)   shift; cmd_pull "$@" ;;
+  push)   shift; cmd_push "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  resume) shift; cmd_resume "$@" ;;
+  codex)  shift; cmd_codex "$@" ;;
+  -h|--help|"") usage ;;
+  *) echo "csync: unknown command '$1'" >&2; usage >&2; exit 1 ;;
+esac
