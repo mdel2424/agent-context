@@ -66,26 +66,72 @@ cmd_status() {
   git -C "$SESSIONS_DIR" status -sb
 }
 
+is_rollout_path() {
+  case "${1##*/}" in
+    *.sync-conflict-*) return 1 ;;
+    rollout-*.jsonl|rollout-*.jsonl.zst) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+stash_rollouts() (
+  local status_file entry path has_rollouts=false
+  local excludes=()
+  status_file=$(mktemp) || return
+  trap 'rm -f -- "$status_file"' EXIT
+  git -C "$SESSIONS_DIR" status --porcelain -z --no-renames --untracked-files=all > "$status_file" || return
+
+  # Exclude unrelated changes so Git can stash rollout paths already deleted from the index.
+  while IFS= read -r -d '' entry; do
+    path=${entry:3}
+    if is_rollout_path "$path"; then
+      has_rollouts=true
+    else
+      excludes+=(":(top,literal,exclude)$path")
+    fi
+  done < "$status_file"
+  [[ "$has_rollouts" == true ]] || return 0
+
+  for path in "${excludes[@]}"; do
+    printf '%s\0' "$path"
+  done |
+    git -C "$SESSIONS_DIR" stash push --include-untracked \
+      -m "csync pull $(machine_name) $(date -Iseconds)" --pathspec-from-file=- --pathspec-file-nul
+)
+
 pull_sessions() {
   ensure_repo || return
-  local status
-  status=$(git -C "$SESSIONS_DIR" status --porcelain) || return
+  local status remote
+  if [[ "${1:-}" == --stash ]]; then
+    git -C "$SESSIONS_DIR" fetch origin main || return
+    remote=$(git -C "$SESSIONS_DIR" rev-parse FETCH_HEAD) || return
+    if ! git -C "$SESSIONS_DIR" merge-base --is-ancestor HEAD "$remote"; then
+      echo "csync: main has commits absent from origin/main. Resolve the local commits before resuming with csync." >&2
+      return 1
+    fi
+    stash_rollouts || return
+    git -C "$SESSIONS_DIR" merge --ff-only --no-autostash "$remote"
+    return
+  fi
+
+  status=$(git -C "$SESSIONS_DIR" status --porcelain --untracked-files=all) || return
   if [[ -n "$status" ]]; then
-    echo "csync: local session changes are pending." >&2
+    echo "csync: local session changes are pending. Use 'csync pull --stash' to save them locally before pulling." >&2
     return 1
   fi
-  git -C "$SESSIONS_DIR" pull --ff-only origin main
+  git -C "$SESSIONS_DIR" pull --no-rebase --ff-only origin main
 }
 
 cmd_pull() {
+  if (( $# > 1 )) || [[ -n "${1:-}" && "$1" != --stash ]]; then
+    echo "Usage: csync pull [--stash]" >&2
+    return 2
+  fi
   if ! flock -nx 8; then
     echo "csync: a session is running. Wait for it to exit before pulling." >&2
     return 1
   fi
-  if ! pull_sessions; then
-    echo "csync: pull failed. Run 'csync push' to sync pending changes or check the output above." >&2
-    return 1
-  fi
+  pull_sessions "$@"
 }
 
 cmd_push() {
@@ -145,7 +191,7 @@ usage() {
 Usage: csync <command> [args...]
 
 Commands:
-  pull                 Fetch and fast-forward ~/.codex/sessions from origin/main
+  pull [--stash]       Fast-forward from origin/main, optionally stashing local rollout changes
   push [message]       Commit new/updated rollouts, safely rebase if needed, and push
   status               Show local and remote sync status
   resume [args...]     Sync when possible, run cresume, then push on exit

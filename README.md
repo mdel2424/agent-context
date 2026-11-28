@@ -29,8 +29,11 @@ Manual commands if you need them:
 ```bash
 csync status          # Check ahead/behind & uncommitted rollouts
 csync pull            # Pull latest rollouts (--ff-only)
+csync pull --stash    # Stash local rollout changes, then pull latest rollouts
 csync push            # Commit & push rollouts (95 MiB guard + safe rebase)
 ```
+
+Use `csync pull --stash && csync resume` to set aside old laptop rollouts before resuming. The stash includes tracked and untracked rollout changes and stays on that machine. List saved stashes with `git -C "${CODEX_HOME:-$HOME/.codex}/sessions" stash list`. The command stops if local commits are missing from the remote.
 
 > **Remember:** `csync` only syncs Codex transcripts—still run `git push` / `git pull` for your actual code!
 
