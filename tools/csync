@@ -45,11 +45,11 @@ with_sync_lock() (
   "$@"
 )
 
-with_session_lock() (
+with_session_lock() {
   ensure_repo_directory || return
   exec 8>>"$SESSIONS_DIR/.git/csync-session.lock" || return
   "$@"
-)
+}
 
 is_rollout_path() {
   case "${1##*/}" in
@@ -232,14 +232,71 @@ prepare_launch() {
   flock -s 8
 }
 
+push_after_terminal_close() {
+  local mode=$1
+  exec 8>&-
+  umask 077
+  exec </dev/null >>"$SESSIONS_DIR/.git/csync-terminal-close.log" 2>&1
+  export GIT_TERMINAL_PROMPT=0
+  printf 'csync: terminal closed at %s\n' "$(date -Iseconds)"
+  with_session_lock with_sync_lock cmd_push auto "$mode $(machine_name) $(date -Iseconds)"
+}
+
+watch_session_exit() {
+  local mode=$1 child=$2 status
+  # The pipe closes if the wrapper goes away before it can finish a normal push.
+  if IFS= read -r status; then
+    return 0
+  fi
+  # Keep the inherited session lock until Codex has stopped, even if csync died first.
+  while status=$(ps -o stat= -p "$child") && [[ "$status" != *Z* ]]; do
+    sleep 0.1
+  done
+  push_after_terminal_close "$mode"
+}
+
+sync_after_hangup() {
+  local mode=$1 child=$2 watcher_fd=$3
+  trap '' HUP
+  if [[ -n "$child" ]]; then
+    kill -HUP "$child" 2>/dev/null || true
+    wait "$child" || true
+  fi
+  if [[ -z "$watcher_fd" ]]; then
+    push_after_terminal_close "$mode" &
+  fi
+  exit 129
+}
+
 cmd_launch() {
-  local mode=$1 rc=0
+  local mode=$1 child='' watcher_fd='' rc=0 push_rc=0
   shift
   with_sync_lock prepare_launch || return
-  "$@" 8>&- || rc=$?
+  trap 'sync_after_hangup "$mode" "$child" "$watcher_fd"' HUP
+  # Keep terminal input and signals while allowing wait to handle a hangup.
+  (trap - INT QUIT; exec "$@") 8>&- <&0 &
+  child=$!
+  if command -v setsid >/dev/null; then
+    exec {watcher_fd}> >(
+      trap '' HUP
+      exec setsid bash "$0" _watch_session_exit "$mode" "$child" >/dev/null 2>&1
+    )
+  fi
+  trap '' INT QUIT
+  wait "$child" || rc=$?
+  child=''
+  trap - INT QUIT
+  if (( rc == 129 )); then
+    sync_after_hangup "$mode" "$child" "$watcher_fd"
+  fi
   flock -u 8 || return
   echo "csync: pushing updated Codex sessions..."
-  with_sync_lock cmd_push auto "$mode $(machine_name) $(date -Iseconds)" || return
+  with_sync_lock cmd_push auto "$mode $(machine_name) $(date -Iseconds)" || push_rc=$?
+  if [[ -n "$watcher_fd" ]]; then
+    (trap '' PIPE; printf 'done\n' >&"$watcher_fd") 2>/dev/null || true
+    exec {watcher_fd}>&-
+  fi
+  (( push_rc == 0 )) || return "$push_rc"
   return "$rc"
 }
 
@@ -262,6 +319,7 @@ case "${1:-}" in
   status) shift; with_sync_lock cmd_status "$@" ;;
   resume) shift; with_session_lock cmd_launch resume cresume "$@" ;;
   codex)  shift; with_session_lock cmd_launch codex codex "$@" ;;
+  _watch_session_exit) shift; watch_session_exit "$@" ;;
   -h|--help|"") usage ;;
   *) echo "csync: unknown command '$1'" >&2; usage >&2; exit 1 ;;
 esac

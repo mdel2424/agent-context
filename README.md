@@ -35,6 +35,7 @@ csync push [message]  # Commit rollouts, safely rebase if needed, and push
 ### Multi-Terminal & Offline Behavior
 
 - **Multiple terminals:** The first `csync` launch pulls (or falls back to local sessions if offline). Additional concurrent `csync` terminals reuse the local copy, and the auto-push waits until the last wrapped session exits so in-progress writes are never snapshotted mid-line.
+- **Closing the terminal:** `csync` starts a helper outside the terminal on systems with `setsid`. It can push after the last wrapped session ends, even if the terminal takes down the wrapper. Check `${CODEX_HOME:-$HOME/.codex}/sessions/.git/csync-terminal-close.log` for the result. If the machine shuts down before the push or the network is unavailable, run `csync push` when back online.
 - **Offline work:** Keep using Codex locally; when back online, close running sessions and run `csync push`.
 - **Stash recovery:** `csync pull --stash` saves tracked and untracked rollout changes in Git's stash before pulling. Inspect stashes with `git -C "${CODEX_HOME:-$HOME/.codex}/sessions" stash list`.
 

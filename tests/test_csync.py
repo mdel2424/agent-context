@@ -3,7 +3,9 @@
 import json
 import os
 from pathlib import Path
+import pty
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -80,12 +82,88 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         return output
 
+    def expect_background_push(self, repo, tip):
+        log = repo / ".git" / "csync-terminal-close.log"
+        deadline = time.monotonic() + 5
+        while self.git(repo, "rev-parse", "origin/main") == tip and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertNotEqual(self.git(self.remote, "rev-parse", "HEAD"), tip,
+                            log.read_text() if log.exists() else "No terminal-close log")
+        self.assertTrue(self.git(self.remote, "show", "HEAD:" + ROOT).endswith("{}"))
+
     def test_resume_selects_real_picker_row_and_pushes_on_exit(self):
         self.ok(self.a, "resume", ROLLOUT=ROOT, THREAD=THREAD,
                 FAKE_BODY='[[ "$1" == resume && "$2" == "$THREAD" ]]; '
                           'echo "{}" >> "$CODEX_HOME/sessions/$ROLLOUT"')
         self.ok(self.b, "pull")
         self.assertEqual((self.b / ROOT).read_bytes(), (self.a / ROOT).read_bytes())
+
+    def test_terminal_close_pushes_after_codex_finishes_writing(self):
+        ready = self.root / "ready"
+        tip = self.git(self.remote, "rev-parse", "HEAD")
+        env = dict(self.env, CODEX_HOME=str(self.a.parent), ROLLOUT=ROOT, READY=str(ready),
+                   FAKE_BODY='read -r input; [[ "$input" == terminal-input ]]; '
+                             'file="$CODEX_HOME/sessions/$ROLLOUT"; '
+                             'finish() { printf "}\\n" >> "$file"; exit 129; }; trap finish HUP; '
+                             'printf "{" >> "$file"; touch "$READY"; while :; do sleep .02; done')
+        pid, terminal = pty.fork()
+        if pid == 0:
+            os.chdir(self.root)
+            os.execvpe("bash", ["bash", str(CSYNC), "codex"], env)
+        try:
+            os.write(terminal, b"terminal-input\n")
+            deadline = time.monotonic() + 5
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(ready.exists())
+            self.assertEqual(self.git(self.remote, "rev-parse", "HEAD"), tip)
+            os.close(terminal)
+            terminal = None
+
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                exited, status = os.waitpid(pid, os.WNOHANG)
+                if exited:
+                    pid = None
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 129)
+                    break
+                time.sleep(.02)
+            self.assertIsNone(pid, "csync did not exit after the terminal closed")
+
+            self.expect_background_push(self.a, tip)
+        finally:
+            if terminal is not None:
+                os.close(terminal)
+            if pid is not None:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                os.waitpid(pid, 0)
+
+    @unittest.skipUnless(shutil.which("setsid"), "requires a detached session")
+    def test_background_push_survives_wrapper_death_and_waits_for_codex(self):
+        ready, release = self.root / "ready", self.root / "release"
+        tip = self.git(self.remote, "rev-parse", "HEAD")
+        active = self.start(self.a, "codex", ROLLOUT=ROOT, READY=str(ready), RELEASE=str(release),
+                            FAKE_BODY='file="$CODEX_HOME/sessions/$ROLLOUT"; printf "{" >> "$file"; '
+                                      'touch "$READY"; while [[ ! -e "$RELEASE" ]]; do sleep .02; done; '
+                                      'printf "}\\n" >> "$file"')
+        try:
+            deadline = time.monotonic() + 5
+            while not ready.exists() and active.poll() is None and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(ready.exists())
+            active.kill()
+            active.wait(timeout=5)
+            self.assertNotEqual(self.sync(self.a, "push")[0], 0)
+            self.assertEqual(self.git(self.remote, "rev-parse", "HEAD"), tip)
+        finally:
+            release.touch()
+            if active.poll() is None:
+                active.kill()
+            self.finish(active)
+        self.expect_background_push(self.a, tip)
 
     def test_concurrent_sessions_defer_upload_until_the_last_exits(self):
         self.write(self.a, SECOND, OTHER)
