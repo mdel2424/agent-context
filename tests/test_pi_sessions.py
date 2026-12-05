@@ -204,7 +204,7 @@ sys.stdout.buffer.write(os.fsencode(selected))
 
 
 class PickerTests(unittest.TestCase):
-    def test_title_workspace_order_and_control_safety(self):
+    def test_name_fallback_last_sent_order_and_control_safety(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
@@ -217,32 +217,57 @@ class PickerTests(unittest.TestCase):
                 return path
 
             old = make("old", "/workspace/api", [
-                {"type": "message", "message": {"role": "assistant", "content": "Do not put in picker"}},
-                {"type": "message", "message": {"role": "user", "content": [
-                    {"type": "image", "data": "not for the picker"}, {"type": "text", "text": "First prompt\nprivate body"},
+                {"type": "message", "timestamp": "2026-12-04T07:00:00Z", "message": {"role": "user", "content": "First prompt"}},
+                {"type": "message", "timestamp": "2026-12-04T08:00:00Z", "message": {"role": "user", "content": [
+                    {"type": "image", "data": "not for the picker"}, {"type": "text", "text": "Last prompt\nprivate body"},
                 ]}},
+                {"type": "message", "timestamp": "2026-12-04T10:00:00Z", "message": {"role": "assistant", "content": "Do not put in picker"}},
                 {"type": "session_info", "name": "Cleared title"}, {"type": "session_info"},
             ])
             new = make("new", "/workspace/ui", [
                 {"type": "session_info", "name": "Earlier title"},
-                {"type": "session_info", "name": "東京\x1b[31m\u202e\0 renewed", "timestamp": "2026-12-04T09:00:00Z"},
+                {"type": "session_info", "name": "東京\x1b[31m\u202e\0 renewed"},
+                {"type": "message", "timestamp": "2026-12-04T09:00:00Z", "message": {"role": "user", "content": "Please verify this"}},
             ])
-            os.utime(old, None)  # A later Git checkout mtime must not outrank real activity.
+            newest = make("newest", "/other/api", [
+                {"type": "message", "timestamp": "2026-12-04T10:00:00Z", "message": {"role": "user", "content": [{"type": "image"}]}},
+            ])
+            os.utime(old, None)  # A later Git checkout mtime must not outrank the last sent message.
             (new.parent / "not-a-session.jsonl").write_text("{}")
             (new.parent / "linked.jsonl").symlink_to(old)
             sessions = picker.list_sessions(root)
-            self.assertEqual([item.path for item in sessions], [new, old])
+            self.assertEqual([item.path for item in sessions], [newest, old, new])
+            self.assertEqual([item.name for item in sessions], ["api", "api", "東京 renewed"])
             self.assertEqual([item.path for item in picker.list_sessions(root, "/workspace/api")], [old])
-            rows = list(picker.picker_rows(sessions, picker.timestamp("2026-12-04T11:00:00Z"), multiline=True))
-            self.assertTrue(rows[0].startswith("0\t東京".encode()))
-            self.assertNotIn(b"\x1b[31m", rows[0])
-            self.assertNotIn("\u202e".encode(), rows[0])
-            self.assertEqual(rows[0].count(b"\0"), 1)
-            self.assertIn(b"\n\x1b[2m/workspace/ui", rows[0])
-            self.assertIn(b"2h ago", rows[0])
-            self.assertIn(b"First prompt", rows[1])
-            self.assertNotIn(b"private body", rows[1])
-            self.assertNotIn(b"Do not put in picker", rows[1])
+            widths = picker.table_widths(80)
+            rows = list(picker.picker_rows(sessions, picker.timestamp("2026-12-04T11:00:00Z"), widths))
+            self.assertTrue(rows[2].startswith("2\t\x1b[1m東京 renewed".encode()))
+            self.assertNotIn(b"\x1b[31m", rows[2])
+            self.assertNotIn("\u202e".encode(), rows[2])
+            self.assertEqual(rows[2].count(b"\0"), 1)
+            self.assertNotIn(b"/workspace/ui", rows[2])
+            self.assertIn(b"2h ago", rows[2])
+            self.assertIn(b"[Image]", rows[0])
+            self.assertIn(b"Last prompt", rows[1])
+            self.assertIn(b"3h ago", rows[1])
+            for hidden in (b"First prompt", b"private body", b"Do not put in picker"):
+                self.assertNotIn(hidden, rows[1])
+            for row in rows:
+                self.assertNotIn(b"\n", row)
+                text = picker.ANSI.sub("", row.decode().split("\t", 1)[1].removesuffix("\0"))
+                self.assertEqual(sum(map(picker.display_width, text)), sum(widths) + 2 * len(picker.COLUMN_GAP))
+
+    def test_fixed_columns_fit_wide_and_narrow_terminals_with_unicode(self):
+        for columns in (30, 50, 80, 120):
+            widths = picker.table_widths(columns)
+            names = ("a", "東京夜景" * 30, "e\u0301")
+            for name in names:
+                for message in ("ok", "明日の予定" * 100):
+                    row = picker.table_row((name, message, "10m ago"), widths)
+                    before_time = row.index("10") if "10" in row else row.index("1…")
+                    self.assertEqual(sum(map(picker.display_width, row[:before_time])),
+                                     widths[0] + widths[1] + 2 * len(picker.COLUMN_GAP))
+                    self.assertLessEqual(sum(map(picker.display_width, row)), columns - 5)
 
 
 class LaunchTests(unittest.TestCase):

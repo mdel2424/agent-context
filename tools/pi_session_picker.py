@@ -16,14 +16,17 @@ import unicodedata
 MAX_LINE = 1024 * 1024
 CANCELLED = 1
 UNAVAILABLE = 2
+COLUMN_GAP = "  "
+ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 
 
 @dataclass(frozen=True)
 class Session:
     path: Path
     cwd: str
-    title: str
-    activity: float
+    name: str
+    last_message: str
+    sent_at: float
 
 
 def plain(text):
@@ -33,22 +36,56 @@ def plain(text):
                    if ch.isspace() or unicodedata.category(ch) not in {"Cc", "Cf", "Cs"}).strip()
 
 
+def display_width(ch):
+    if unicodedata.category(ch) in {"Mn", "Me"}:
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in {"W", "F"} else 1
+
+
+def fit_cell(text, width):
+    size = sum(map(display_width, text))
+    if size <= width:
+        return text + " " * (width - size)
+    end, size = 0, 0
+    for ch in text:
+        step = display_width(ch)
+        if size + step > width - 1:
+            break
+        size += step
+        end += 1
+    return text[:end] + "…" + " " * (width - size - 1)
+
+
+def table_widths(columns):
+    # Reserve the two margins, selection gutter, and scrollbar.
+    usable = max(3, columns - 5 - 2 * len(COLUMN_GAP))
+    clock = min(10, max(1, usable // 4))
+    remaining = usable - clock
+    name = min(24, max(min(14, remaining // 2), remaining * 2 // 5))
+    return name, remaining - name, clock
+
+
 def short_title(text):
-    title = plain(text[:512]) if isinstance(text, str) else ""
+    title = plain(ANSI.sub("", text[:512])) if isinstance(text, str) else ""
     return title[:159].rstrip() + "…" if len(title) > 160 else title
 
 
-def prompt_title(content):
+def message_preview(content):
     if isinstance(content, str):
         content = [{"type": "text", "text": content}]
     if not isinstance(content, list):
         return ""
+    image = False
     for block in content:
-        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "image":
+            image = True
+        if block.get("type") == "text" and isinstance(block.get("text"), str):
             for line in block["text"][:4096].splitlines():
-                if title := short_title(line):
-                    return title
-    return ""
+                if preview := short_title(line):
+                    return preview
+    return "[Image]" if image else ""
 
 
 def timestamp(value):
@@ -93,23 +130,20 @@ def session_info(path):
             cwd = header.get("cwd")
             if header.get("type") != "session" or not isinstance(cwd, str) or not cwd.startswith("/") or "\0" in cwd:
                 return None
-            name = prompt = ""
-            activity = timestamp(header.get("timestamp"))
+            name = last_message = ""
+            sent_at = 0
             for raw in lines:
-                # Most lines are tool output or model metadata, which needn't be parsed.
-                if b'"session_info"' not in raw and not (b'"message"' in raw and (b'"user"' in raw or b'"assistant"' in raw)):
+                # Most lines are assistant replies or tool output. Never display either.
+                if b'"session_info"' not in raw and not (b'"message"' in raw and b'"user"' in raw):
                     continue
                 entry = read_object(raw)
-                kind = entry.get("type")
-                if kind == "session_info":
+                if entry.get("type") == "session_info":
                     name = short_title(entry.get("name"))
-                    activity = max(activity, timestamp(entry.get("timestamp")))
-                elif kind == "message" and isinstance(message := entry.get("message"), dict):
-                    if message.get("role") == "user" and not prompt:
-                        prompt = prompt_title(message.get("content"))
-                    if message.get("role") in ("user", "assistant"):
-                        activity = max(activity, timestamp(message.get("timestamp")) or timestamp(entry.get("timestamp")))
-            return Session(path, cwd, name or prompt or "Untitled session", activity or os.fstat(stream.fileno()).st_mtime)
+                elif entry.get("type") == "message" and isinstance(message := entry.get("message"), dict):
+                    if message.get("role") == "user":
+                        last_message = message_preview(message.get("content"))
+                        sent_at = timestamp(message.get("timestamp")) or timestamp(entry.get("timestamp"))
+            return Session(path, cwd, name or short_title(Path(cwd).name) or "/", last_message, sent_at)
     except OSError:
         return None
 
@@ -121,7 +155,7 @@ def list_sessions(root, current=None):
             continue
         if (session := session_info(path)) and (current is None or os.path.realpath(session.cwd) == current):
             sessions.append(session)
-    return sorted(sessions, key=lambda session: (-session.activity, str(session.path)))
+    return sorted(sessions, key=lambda session: (session.name.casefold(), -session.sent_at, str(session.path)))
 
 
 def relative_age(activity, now):
@@ -137,13 +171,19 @@ def relative_age(activity, now):
     return datetime.fromtimestamp(activity).strftime("%Y-%m-%d")
 
 
-def picker_rows(sessions, now, *, multiline):
-    home = str(Path.home())
-    layout = "\n" if multiline else "    "
+def table_row(values, widths, *, style=False):
+    cells = [fit_cell(text, width) for text, width in zip(values, widths)]
+    if style:
+        cells[0] = f"\x1b[1m{cells[0]}\x1b[0m"
+        cells[2] = f"\x1b[2m{cells[2]}\x1b[0m"
+    return COLUMN_GAP.join(cells)
+
+
+def picker_rows(sessions, now, widths):
     for index, session in enumerate(sessions):
-        cwd = "~" + session.cwd[len(home):] if session.cwd == home or session.cwd.startswith(home + "/") else session.cwd
-        meta = f"{plain(cwd)}  ·  {relative_age(session.activity, now)}"
-        yield f"{index}\t{session.title}{layout}\x1b[2m{meta}\x1b[0m\0".encode("utf-8")
+        ago = relative_age(session.sent_at, now) if session.sent_at else "—"
+        row = table_row((session.name, session.last_message or "—", ago), widths, style=True)
+        yield f"{index}\t{row}\0".encode("utf-8")
 
 
 def main():
@@ -157,17 +197,20 @@ def main():
         print("psync: no Pi sessions found" + (" in this workspace." if current else "."), file=sys.stderr)
         return CANCELLED
 
+    try:
+        columns = os.get_terminal_size(sys.stderr.fileno()).columns or 80
+    except OSError:
+        columns = 80
+    widths = table_widths(columns)
+    labels = table_row(("SESSION", "LAST SENT MESSAGE", "TIME"), widths)
     # Use a predictable picker: personal fzf options may include custom output or shell bindings.
     env = {k: v for k, v in os.environ.items() if k not in {"FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE"}}
     try:
-        version = subprocess.run(["fzf", "--version"], capture_output=True, env=env, check=True).stdout
-        match = re.match(rb"(\d+)\.(\d+)", version)
-        multiline = bool(match and tuple(map(int, match.groups())) >= (0, 53))
         result = subprocess.run(
             ["fzf", "--read0", "--print0", "--ansi", "--delimiter=\t", "--with-nth=2..", "--no-sort",
              "--layout=reverse", "--no-hscroll", "--margin=0,1", "--info=inline", "--ellipsis=…", "--pointer=▸",
-             "--prompt=Find session › ", "--header=Enter open  ·  Esc cancel  ·  Search titles and workspaces"],
-            input=b"".join(picker_rows(sessions, time.time(), multiline=multiline)), stdout=subprocess.PIPE, env=env,
+             "--prompt=Find session › ", f"--header=Enter open  ·  Esc cancel\n{labels}"],
+            input=b"".join(picker_rows(sessions, time.time(), widths)), stdout=subprocess.PIPE, env=env,
         )
     except (OSError, subprocess.SubprocessError):
         return UNAVAILABLE
