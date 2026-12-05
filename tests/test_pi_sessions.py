@@ -25,6 +25,7 @@ def load(name, path):
 
 psync = load("psync", TOOLS / "psync")
 importer = load("codex_to_pi", TOOLS / "codex-to-pi")
+picker = load("pi_session_picker", TOOLS / "pi_session_picker.py")
 
 
 class SyncTests(unittest.TestCase):
@@ -156,11 +157,92 @@ class SyncTests(unittest.TestCase):
             self.b.pull()
         self.assertFalse((self.b.root / "README.md").exists())
 
+    @contextlib.contextmanager
+    def fake_picker(self, script):
+        picker_file = self.root / "pi_session_picker.py"
+        picker_file.write_text(script)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(psync, "__file__", str(self.root / "psync")))
+            stack.enter_context(patch.object(psync.shutil, "which", return_value="/fake/fzf"))
+            for stream in (psync.sys.stdin, psync.sys.stdout, psync.sys.stderr):
+                stack.enter_context(patch.object(stream, "isatty", return_value=True))
+            yield
+
+    def test_resume_pulls_before_picker_and_does_not_hold_writer_lock(self):
+        path = self.session(self.a, "picker")
+        self.a.push()
+        script = f"""
+import fcntl, os, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+assert sys.argv[2:] == ['--cwd-only']
+selected = root / {str(path)!r}
+assert selected.is_file(), 'pull must precede the chooser'
+with (root / '.git/psync-active.lock').open('ab') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+sys.stdout.buffer.write(os.fsencode(selected))
+"""
+        with self.fake_picker(script):
+            args, prepared = self.b.pick_resume(["--resume", "--cwd-only", "--thinking", "high"])
+        self.assertEqual(args, ["--session", str(self.b.root / path), "--thinking", "high"])
+        self.assertTrue(prepared)
+
+    def test_resume_cancel_never_launches_pi_or_pushes_sessions(self):
+        with self.fake_picker("raise SystemExit(1)\n"), patch.object(self.a, "push") as push:
+            self.assertEqual(self.a.launch(["--resume"], picker=True), 0)
+            push.assert_not_called()
+
+    def test_resume_native_opt_out_strips_wrapper_flag(self):
+        self.assertEqual(self.a.pick_resume(["--resume", "--native", "--offline"]),
+                         (["--resume", "--offline"], False))
+
     def test_manual_sync_refuses_active_wrapper(self):
         with self.a.lock("active", shared=True):
             with self.assertRaises(BlockingIOError):
                 with self.a.lock("active", nonblocking=True):
                     self.fail("lock acquired during a session")
+
+
+class PickerTests(unittest.TestCase):
+    def test_title_workspace_order_and_control_safety(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def make(id, cwd, entries):
+                directory = root / f"--{id}--"
+                directory.mkdir()
+                path = directory / f"2026-12-04T12-00-00-123Z_{id}.jsonl"
+                header = dict(type="session", version=3, id=id, cwd=cwd, timestamp="2026-12-04T00:00:00Z")
+                path.write_text("".join(json.dumps(value) + "\n" for value in [header, *entries]))
+                return path
+
+            old = make("old", "/workspace/api", [
+                {"type": "message", "message": {"role": "assistant", "content": "Do not put in picker"}},
+                {"type": "message", "message": {"role": "user", "content": [
+                    {"type": "image", "data": "not for the picker"}, {"type": "text", "text": "First prompt\nprivate body"},
+                ]}},
+                {"type": "session_info", "name": "Cleared title"}, {"type": "session_info"},
+            ])
+            new = make("new", "/workspace/ui", [
+                {"type": "session_info", "name": "Earlier title"},
+                {"type": "session_info", "name": "東京\x1b[31m\u202e\0 renewed", "timestamp": "2026-12-04T09:00:00Z"},
+            ])
+            os.utime(old, None)  # A later Git checkout mtime must not outrank real activity.
+            (new.parent / "not-a-session.jsonl").write_text("{}")
+            (new.parent / "linked.jsonl").symlink_to(old)
+            sessions = picker.list_sessions(root)
+            self.assertEqual([item.path for item in sessions], [new, old])
+            self.assertEqual([item.path for item in picker.list_sessions(root, "/workspace/api")], [old])
+            rows = list(picker.picker_rows(sessions, picker.timestamp("2026-12-04T11:00:00Z"), multiline=True))
+            self.assertTrue(rows[0].startswith("0\t東京".encode()))
+            self.assertNotIn(b"\x1b[31m", rows[0])
+            self.assertNotIn("\u202e".encode(), rows[0])
+            self.assertEqual(rows[0].count(b"\0"), 1)
+            self.assertIn(b"\n\x1b[2m/workspace/ui", rows[0])
+            self.assertIn(b"2h ago", rows[0])
+            self.assertIn(b"First prompt", rows[1])
+            self.assertNotIn(b"private body", rows[1])
+            self.assertNotIn(b"Do not put in picker", rows[1])
 
 
 class LaunchTests(unittest.TestCase):

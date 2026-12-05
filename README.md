@@ -1,6 +1,6 @@
 # Cross-Device Agent Session Sync
 
-For Pi, use [`psync` and `codex-to-pi`](docs/pi-sessions.md). Pi has its own private session repository and uses its native resume picker. The Codex workflow below is still supported for archived and legacy sessions.
+For Pi, use [`psync` and `codex-to-pi`](docs/pi-sessions.md). Pi has its own private session repository. `psync resume` uses a compact `fzf` picker when available and falls back to Pi's native picker. The Codex workflow below is still supported for archived and legacy sessions.
 
 ## Cross-Device Codex Sync (`csync`)
 

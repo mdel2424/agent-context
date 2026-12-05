@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -226,7 +227,57 @@ class Sync:
         except (SyncError, subprocess.TimeoutExpired, OSError) as exc:
             raise SyncError(f"{exc}\nLocal sessions are intact; retry `psync push` after resolving this.") from exc
 
-    def launch(self, args):
+    def pull_when_possible(self):
+        try:
+            self.pull()
+        except (SyncError, OSError, subprocess.TimeoutExpired) as exc:
+            print(f"psync: using local sessions: {exc}", file=sys.stderr)
+
+    def pick_resume(self, args):
+        """Return Pi argv and whether the pre-picker pull has already been considered."""
+        flags, separator, remaining = list(args), [], []
+        if "--" in flags:
+            pos = flags.index("--")
+            flags, separator, remaining = flags[:pos], ["--"], flags[pos + 1:]
+        native, cwd_only = "--native" in flags, "--cwd-only" in flags
+        flags = [arg for arg in flags if arg not in {"--native", "--cwd-only"}]
+        args = flags + separator + remaining
+        native_only = {"-h", "--help", "-v", "--version", "-p", "--print", "--mode", "--list-models", "--export",
+                       "--no-session", "--session", "--session-id", "--fork", "--resume", "-r", "--continue", "-c"}
+        picker = Path(__file__).resolve().with_name("pi_session_picker.py")
+        if (native or any(flag.split("=", 1)[0] in native_only for flag in flags[1:])
+                or not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr))
+                or not picker.is_file() or not shutil.which("fzf")):
+            return args, False
+
+        if self.gitdir.exists():
+            self.verify_repo()
+            with self.lock("git"):
+                try:
+                    with self.lock("active", nonblocking=True):
+                        self.pull_when_possible()
+                except BlockingIOError:
+                    pass
+        # Don't hold the active lock while the picker is waiting for input. A different
+        # wrapped Pi can finish its normal push even if this chooser is left open.
+        result = subprocess.run([sys.executable, str(picker), str(self.root), *(["--cwd-only"] if cwd_only else [])],
+                                stdout=subprocess.PIPE)
+        if result.returncode in (1, 130, -2):
+            return None, True
+        if result.returncode == 0:
+            chosen = Path(os.fsdecode(result.stdout))
+            if (chosen.parent.parent == self.root and session_id(str(chosen.relative_to(self.root)))
+                    and not chosen.is_symlink() and not chosen.parent.is_symlink() and chosen.is_file()):
+                return ["--session", str(chosen), *args[1:]], True
+        print("psync: using Pi's built-in session picker.", file=sys.stderr)
+        return args, True
+
+    def launch(self, args, *, picker=False):
+        prepared = False
+        if picker:
+            args, prepared = self.pick_resume(args)
+            if args is None:
+                return 0
         if not self.gitdir.exists():
             print("psync: not set up; starting Pi locally (no sync).", file=sys.stderr)
             os.execvp("pi", ["pi", *args])
@@ -235,10 +286,8 @@ class Sync:
             with self.lock("git"):
                 try:
                     fd = live.enter_context(self.lock("active", nonblocking=True))
-                    try:
-                        self.pull()
-                    except (SyncError, OSError, subprocess.TimeoutExpired) as exc:
-                        print(f"psync: using local sessions: {exc}", file=sys.stderr)
+                    if not prepared:
+                        self.pull_when_possible()
                     fcntl.flock(fd, fcntl.LOCK_SH)
                 except BlockingIOError:
                     fd = live.enter_context(self.lock("active", shared=True))
@@ -281,7 +330,7 @@ class Sync:
 
 LAUNCH_COMMANDS = {
     "codex": "Pull, open Pi with ChatGPT Codex models, push on exit",
-    "resume": "Pull, open Pi's resume picker, push on exit",
+    "resume": "Pull, pick a session (use --native for Pi's picker), push on exit",
     "pi": "Pull, open Pi with its configured defaults, push on exit",
 }
 
@@ -324,7 +373,7 @@ def main():
                 a in {"--session-dir", "--agent-dir"} or a.startswith(("--session-dir=", "--agent-dir=")) for a in pi_args
             ):
                 raise SyncError("Use default session storage with psync. Run plain pi for custom storage.")
-            return sync.launch(launch_args(args.action, pi_args))
+            return sync.launch(launch_args(args.action, pi_args), picker=args.action == "resume")
         else:
             sync.verify_repo()
             with sync.lock("git"):
