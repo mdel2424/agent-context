@@ -1,4 +1,8 @@
-# Cross-Device Codex Sync (`csync`)
+# Cross-Device Agent Session Sync
+
+For Pi, use [`psync` and `codex-to-pi`](docs/pi-sessions.md). Pi has its own private session repository and uses its native resume picker. The Codex workflow below is still supported for archived and legacy sessions.
+
+## Cross-Device Codex Sync (`csync`)
 
 A lightweight, Git-backed wrapper (`tools/csync`) and agent setup skill (`skills/codex-sync-setup`) for syncing [Codex CLI](https://github.com/openai/codex) session transcripts (`~/.codex/sessions`) across machines using your own **private** Git repository.
 
@@ -10,7 +14,7 @@ A lightweight, Git-backed wrapper (`tools/csync`) and agent setup skill (`skills
 | **Codex sessions** | `~/.codex/sessions` (your **private** Git repo) | `csync` over HTTPS/SSH Git |
 | **Sync tool & setup skill** | `~/.agent-context` (this public repo) | `git pull` |
 
-> **Important:** This repository only contains the `csync` helper, its tests, and the setup skill. Keep your actual `~/.codex/sessions` repository **private** — session rollouts contain your prompts, code snippets, and command outputs.
+> **Important:** This repository contains tooling, tests, and setup skills, not transcripts. Keep your actual `~/.codex/sessions` repository **private** — session rollouts contain your prompts, code snippets, and command outputs.
 
 ---
 

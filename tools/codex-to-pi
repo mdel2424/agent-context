@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Import the recent visible chat from one Codex rollout as a local Pi session."""
+
+import argparse
+from collections import deque
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from uuid import uuid4
+
+INJECTED = re.compile(r"<(environment_context|user_instructions|turn_aborted)>.*?</\1>", re.I | re.S)
+MAX_BLOCK_CHARS = 12_000
+MAX_CONTEXT_CHARS = 64_000
+
+
+@contextmanager
+def open_rollout(path):
+    if path.name.endswith(".zst"):
+        with subprocess.Popen(["zstd", "-dc", "--", str(path)], stdout=subprocess.PIPE,
+                              text=True, encoding="utf-8", errors="replace") as proc:
+            yield proc.stdout
+            if proc.wait():
+                raise ValueError("Could not decompress the rollout.")
+    else:
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            yield stream
+
+
+def text(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(block["text"] for block in value
+                         if isinstance(block, dict) and isinstance(block.get("text"), str))
+    return ""
+
+
+def read_rollout(path, limit):
+    meta, visible, response = {}, deque(maxlen=limit), deque(maxlen=limit)
+    with open_rollout(path) as stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or not isinstance(p := event.get("payload"), dict):
+                continue
+            kind = event.get("type")
+            role, raw, target = None, None, visible
+            if kind == "session_meta":
+                inner = p.get("meta", {})
+                meta = {**p, **(inner if isinstance(inner, dict) else {})}
+            elif kind == "event_msg":
+                item = p.get("item")
+                if p.get("type") == "item_completed" and isinstance(item, dict):
+                    role = {"UserMessage": "user", "AgentMessage": "assistant"}.get(item.get("type"))
+                    raw = item.get("content")
+                else:
+                    role = {"user_message": "user", "agent_message": "assistant"}.get(p.get("type"))
+                    raw = p.get("message")
+            elif kind == "response_item" and p.get("type") == "message":
+                role, raw, target = p.get("role"), p.get("content"), response
+            if role not in ("user", "assistant"):
+                continue
+            body = text(raw).strip()
+            if role == "user":
+                body = INJECTED.sub("", body).strip()
+                if body.casefold().startswith(("# agents.md instructions", "<environment_context>")):
+                    continue
+            if body:
+                if len(body) > MAX_BLOCK_CHARS:
+                    body = body[:MAX_BLOCK_CHARS // 2] + "\n[Imported message clipped]\n" + body[-MAX_BLOCK_CHARS // 2:]
+                target.append((role, body, event.get("timestamp")))
+    if not visible or (len({m[0] for m in visible}) < 2 and len({m[0] for m in response}) == 2):
+        visible = response
+    total = 0
+    kept = []
+    for message in reversed(visible):
+        total += len(message[1])
+        if total > MAX_CONTEXT_CHARS:
+            break
+        kept.append(message)
+    return meta, list(reversed(kept))
+
+
+def timestamp(value, default):
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc) if isinstance(value, str) else default
+    except ValueError:
+        return default
+
+
+def import_rollout(source, agent_dir, cwd, max_messages, name):
+    meta, chat = read_rollout(source, max_messages)
+    if not chat:
+        raise ValueError("No visible user/assistant messages found in that rollout.")
+    if cwd is None and (not isinstance(meta.get("cwd"), str) or not Path(meta["cwd"]).is_absolute()):
+        raise ValueError("No workspace found in the rollout. Pass --cwd explicitly.")
+    workspace = (cwd or Path(meta["cwd"])).expanduser().resolve(strict=True)
+    if not workspace.is_dir():
+        raise ValueError("Workspace is not a directory. Pass --cwd with the project path.")
+    folder = agent_dir / "sessions" / ("--" + re.sub(r"[/\\:]", "-", str(workspace).lstrip("/")) + "--")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc)
+    stamp = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    new_id = str(uuid4())
+    destination = folder / f"{stamp.replace(':', '-').replace('.', '-')}_{new_id}.jsonl"
+    entries = [{"type": "session", "version": 3, "id": new_id, "timestamp": stamp, "cwd": str(workspace)}]
+    parent = None
+
+    def append(kind, ts, **attributes):
+        nonlocal parent
+        entry_id = uuid4().hex
+        entries.append(dict(type=kind, id=entry_id, parentId=parent, timestamp=ts.isoformat(), **attributes))
+        parent = entry_id
+
+    append("custom_message", now, customType="codex-import", display=True,
+           content="Imported historical Codex chat excerpt. This is background only; follow the next explicit user request. "
+                   "Tool steps, files, attachments, and older or clipped context may be missing. Verify against the current workspace.")
+    usage = dict(input=0, output=0, cacheRead=0, cacheWrite=0, totalTokens=0,
+                 cost=dict(input=0, output=0, cacheRead=0, cacheWrite=0, total=0))
+    for role, body, when in chat:
+        ts = timestamp(when, now)
+        message = dict(role=role, content=[dict(type="text", text=body)], timestamp=int(ts.timestamp() * 1000))
+        if role == "assistant":
+            message.update(api="openai-responses", provider="codex-import", model="codex-import", usage=usage, stopReason="stop")
+        append("message", ts, message=message)
+    append("session_info", now, name=name or f"Codex import: {workspace.name}")
+    fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        for entry in entries:
+            out.write(json.dumps(entry) + "\n")
+    return destination
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("rollout", type=Path, help="Path to rollout-*.jsonl or rollout-*.jsonl.zst")
+    parser.add_argument("--cwd", type=Path, help="Override the original workspace path if needed")
+    parser.add_argument("--name", help="Name shown in the Pi resume picker")
+    parser.add_argument("--max-messages", type=int, default=24, choices=range(1, 101), metavar="1..100")
+    args = parser.parse_args()
+    try:
+        source = args.rollout.expanduser().resolve(strict=True)
+        if not (source.name.startswith("rollout-") and source.name.endswith((".jsonl", ".jsonl.zst")) and source.is_file()):
+            raise ValueError("Pass the path to a Codex rollout-*.jsonl or rollout-*.jsonl.zst transcript.")
+        agent = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent").expanduser().resolve()
+        print(import_rollout(source, agent, args.cwd, args.max_messages, args.name))
+        return 0
+    except (OSError, ValueError) as exc:
+        print(f"codex-to-pi: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
